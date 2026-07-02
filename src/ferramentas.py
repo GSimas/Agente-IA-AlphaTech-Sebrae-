@@ -1,4 +1,5 @@
 import os
+import re
 from langchain_core.tools import tool
 from supabase.client import create_client
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -8,6 +9,60 @@ from dotenv import load_dotenv
 
 # Carrega a chave da API do arquivo .env para a memória
 load_dotenv()
+
+# Palavras-chave que alteram dados/esquema — nunca permitidas nesta tool somente-leitura
+_PALAVRAS_PROIBIDAS = (
+    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "CREATE",
+    "GRANT", "REVOKE", "EXEC", "EXECUTE", "CALL", "MERGE", "REPLACE",
+    "ATTACH", "DETACH", "VACUUM", "COPY", "COMMENT", "LOCK",
+)
+
+
+def _remover_literais_string(query: str) -> str:
+    """Substitui o conteúdo de literais 'string' por vazio, para que palavras
+    dentro de valores de texto (ex: ILIKE '%update%') não disparem falsos positivos
+    na checagem de palavras-chave proibidas."""
+    return re.sub(r"'(?:[^']|'')*'", "''", query)
+
+
+def _validar_query_somente_leitura(query: str) -> str | None:
+    """
+    Garante que a query é uma única instrução SELECT/WITH (CTE) somente-leitura.
+    Retorna a mensagem de erro se a query for rejeitada, ou None se estiver válida.
+    """
+    query_limpa = query.strip().rstrip(";").strip()
+
+    if not query_limpa:
+        return "Query vazia."
+
+    query_sem_literais = _remover_literais_string(query_limpa)
+
+    # Bloqueia múltiplas instruções (statement stacking) — ex: "SELECT ...; DROP TABLE ..."
+    if ";" in query_sem_literais:
+        return (
+            "Apenas uma única instrução SQL é permitida por chamada. "
+            "Remova os pontos e vírgulas extras e execute uma consulta por vez."
+        )
+
+    primeira_palavra = re.match(r"^\s*(\w+)", query_sem_literais)
+    primeira_palavra = primeira_palavra.group(1).upper() if primeira_palavra else ""
+
+    if primeira_palavra not in ("SELECT", "WITH"):
+        return (
+            "Apenas consultas SELECT (ou CTEs com WITH) são permitidas nesta ferramenta. "
+            "Comandos de escrita ou alteração de esquema (INSERT/UPDATE/DELETE/DROP/ALTER/etc.) "
+            "não são autorizados."
+        )
+
+    # Bloqueia CTEs que modificam dados (ex: "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x")
+    for palavra in _PALAVRAS_PROIBIDAS:
+        if re.search(rf"\b{palavra}\b", query_sem_literais, flags=re.IGNORECASE):
+            return (
+                f"A palavra-chave '{palavra}' não é permitida nesta ferramenta somente-leitura. "
+                "Utilize apenas comandos SELECT."
+            )
+
+    return None
 
 
 # 1. Tool de Consulta SQL (Dados Quantitativos - AGORA NA NUVEM)
@@ -34,6 +89,10 @@ def consultar_banco_sql(query: str) -> str:
 
     if not string_conexao:
         return "Erro interno: A variável SUPABASE_DB_URL não foi encontrada no .env."
+
+    erro_validacao = _validar_query_somente_leitura(query)
+    if erro_validacao:
+        return f"Query rejeitada por segurança: {erro_validacao}"
 
     try:
         # A MÁGICA ESTÁ AQUI: Liberando acesso a múltiplas tabelas e puxando 3 exemplos reais
